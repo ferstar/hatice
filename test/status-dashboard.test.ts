@@ -152,14 +152,14 @@ describe('StatusDashboard', () => {
 
     it('shows rate limited state correctly', () => {
       const tracker = new RateLimitTracker();
-      tracker.recordLimit('anthropic', 30_000);
+      tracker.recordLimit('codex', 30_000);
       const dashboard = new StatusDashboard(() => makeSnapshot(), {
         renderFn: () => {},
         rateLimitTracker: tracker,
       });
       const output = dashboard.renderSnapshot(makeSnapshot());
       expect(output).toContain('RATE LIMITED');
-      expect(output).toContain('anthropic');
+      expect(output).toContain('codex');
       expect(output).toContain('retry');
     });
 

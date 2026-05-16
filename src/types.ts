@@ -77,7 +77,7 @@ export interface haticeConfig {
   workspace: WorkspaceConfig;
   hooks: HooksConfig;
   agent: AgentConfig;
-  claude: ClaudeConfig;
+  codex: CodexConfig;
   server: ServerConfig;
 }
 
@@ -115,7 +115,7 @@ export interface AgentConfig {
   retryOnNormalExit: boolean;
 }
 
-export interface ClaudeConfig {
+export interface CodexConfig {
   model: string | null;
   permissionMode: string;
   turnTimeoutMs: number;
@@ -124,7 +124,7 @@ export interface ClaudeConfig {
   disallowedTools: string[] | null;
   systemPrompt: string | null;
   canUseTool: Record<string, boolean> | null;
-  claudeCodePath: string | null;
+  codexPath: string | null;
   autoRespondToInput: boolean;
   dryRun: boolean;
 }

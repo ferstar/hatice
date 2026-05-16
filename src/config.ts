@@ -43,7 +43,7 @@ const agentSchema = z.object({
   retryOnNormalExit: z.boolean().default(false),
 });
 
-const claudeSchema = z.object({
+const codexSchema = z.object({
   model: z.string().nullable().default(null),
   permissionMode: z.string().default('bypassPermissions'),
   turnTimeoutMs: z.number().default(3_600_000),
@@ -52,7 +52,7 @@ const claudeSchema = z.object({
   disallowedTools: z.array(z.string()).nullable().default(null),
   systemPrompt: z.string().nullable().default(null),
   canUseTool: z.record(z.string(), z.boolean()).nullable().default(null),
-  claudeCodePath: z.string().nullable().default(null),
+  codexPath: z.string().nullable().default(null),
   autoRespondToInput: z.boolean().default(true),
   dryRun: z.boolean().default(false),
 });
@@ -80,7 +80,7 @@ const haticeConfigSchema = z.object({
     maxConcurrentAgentsByState: {},
     retryOnNormalExit: false,
   }),
-  claude: claudeSchema.default({
+  codex: codexSchema.default({
     model: null,
     permissionMode: 'bypassPermissions',
     turnTimeoutMs: 3_600_000,
@@ -89,7 +89,7 @@ const haticeConfigSchema = z.object({
     disallowedTools: null,
     systemPrompt: null,
     canUseTool: null,
-    claudeCodePath: null,
+    codexPath: null,
     autoRespondToInput: true,
     dryRun: false,
   }),
@@ -157,6 +157,7 @@ export function parseWorkflow(content: string): {
  * Throws `ConfigError` on validation failure.
  */
 export function validateConfig(raw: Record<string, unknown>): haticeConfig {
+  assertNoLegacyConfigKeys(raw);
   const result = haticeConfigSchema.safeParse(raw);
 
   if (!result.success) {
@@ -167,6 +168,17 @@ export function validateConfig(raw: Record<string, unknown>): haticeConfig {
   }
 
   return result.data as haticeConfig;
+}
+
+function assertNoLegacyConfigKeys(raw: Record<string, unknown>): void {
+  if ('claude' in raw) {
+    throw new ConfigError('Invalid configuration: top-level "claude" is no longer supported; use "codex"');
+  }
+
+  const codex = raw.codex;
+  if (codex && typeof codex === 'object' && !Array.isArray(codex) && 'claudeCodePath' in codex) {
+    throw new ConfigError('Invalid configuration: "codex.claudeCodePath" is no longer supported; use "codex.codexPath"');
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,25 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Issue, ClaudeConfig, TrackerConfig, TokenUsage } from '../src/types.js';
+import type { Issue, CodexConfig, TrackerConfig } from '../src/types.js';
 import type { AgentRunnerOptions } from '../src/agent-runner.js';
 import type { SessionLogger } from '../src/session-logger.js';
 import type { RateLimitTracker } from '../src/rate-limiter.js';
-import type { InputHandler } from '../src/input-handler.js';
 
-// ── Mock the Claude Agent SDK ────────────────────────────────────────────────
+const mockRunTurn = vi.fn();
+let lastClientOptions: any = null;
 
-const mockQuery = vi.fn();
-const mockCreateSdkMcpServer = vi.fn((_opts: any) => ({ name: _opts.name }));
-const mockTool = vi.fn((name: string, desc: string, schema: any, handler: any) => ({
-  name, description: desc, schema, handler,
+vi.mock('../src/codex-app-server.js', () => ({
+  CodexAppServerClient: vi.fn().mockImplementation((options: any) => {
+    lastClientOptions = options;
+    return {
+      runTurn: (...args: any[]) => mockRunTurn(...args),
+    };
+  }),
 }));
-
-vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
-  query: (...args: any[]) => mockQuery(...args),
-  createSdkMcpServer: (...args: any[]) => mockCreateSdkMcpServer(...args),
-  tool: (...args: any[]) => mockTool(...args),
-}));
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeIssue(overrides: Partial<Issue> = {}): Issue {
   return {
@@ -41,9 +36,9 @@ function makeIssue(overrides: Partial<Issue> = {}): Issue {
   };
 }
 
-function makeClaudeConfig(overrides: Partial<ClaudeConfig> = {}): ClaudeConfig {
+function makeCodexConfig(overrides: Partial<CodexConfig> = {}): CodexConfig {
   return {
-    model: 'claude-sonnet-4-20250514',
+    model: 'gpt-5.4',
     permissionMode: 'default',
     turnTimeoutMs: 60_000,
     stallTimeoutMs: 30_000,
@@ -51,8 +46,9 @@ function makeClaudeConfig(overrides: Partial<ClaudeConfig> = {}): ClaudeConfig {
     disallowedTools: null,
     systemPrompt: null,
     canUseTool: null,
-    claudeCodePath: null,
+    codexPath: null,
     autoRespondToInput: false,
+    dryRun: false,
     ...overrides,
   };
 }
@@ -77,48 +73,38 @@ function makeOptions(overrides: Partial<AgentRunnerOptions> = {}): AgentRunnerOp
     promptTemplate: 'Fix issue {{ issue.identifier }}: {{ issue.title }}',
     attempt: 1,
     maxTurns: 3,
-    claudeConfig: makeClaudeConfig(),
+    codexConfig: makeCodexConfig(),
     trackerConfig: makeTrackerConfig(),
     abortController: new AbortController(),
     ...overrides,
   };
 }
 
-/** Create an async generator from an array of messages. */
-async function* asyncGen<T>(items: T[]): AsyncGenerator<T> {
-  for (const item of items) {
-    yield item;
-  }
-}
-
-function makeSuccessMessages() {
-  return [
-    { type: 'system', subtype: 'init', session_id: 'test-session-123' },
-    {
-      type: 'result',
-      subtype: 'success',
-      result: 'Done',
-      usage: {
-        input_tokens: 100,
-        output_tokens: 50,
-        cache_read_input_tokens: 10,
-        cache_creation_input_tokens: 5,
-      },
-      total_cost_usd: 0.01,
+function makeSuccessfulTurnResult() {
+  return {
+    threadId: 'thread-123',
+    turnId: 'turn-123',
+    status: 'completed',
+    usage: {
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      cacheReadInputTokens: 10,
+      cacheCreationInputTokens: 0,
+      costUsd: 0,
     },
-  ];
+    errorMessage: null,
+  };
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 describe('AgentRunner', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    lastClientOptions = null;
+    mockRunTurn.mockResolvedValue(makeSuccessfulTurnResult());
   });
 
   it('run: returns normal result on successful completion', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions());
     const result = await runner.run();
@@ -134,36 +120,61 @@ describe('AgentRunner', () => {
   });
 
   it('run: uses rendered prompt template for turn 1', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions());
     await runner.run();
 
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-    const callArgs = mockQuery.mock.calls[0][0];
+    expect(mockRunTurn).toHaveBeenCalledTimes(1);
+    const callArgs = mockRunTurn.mock.calls[0][0];
     expect(callArgs.prompt).toBe('Fix issue MT-42: Fix the login bug');
   });
 
-  it('run: passes maxTurns to SDK query and calls once', async () => {
-    mockQuery.mockReturnValueOnce(asyncGen(makeSuccessMessages()));
-
+  it('run: maps codex config into Codex thread options', async () => {
     const { AgentRunner } = await import('../src/agent-runner.js');
-    const runner = new AgentRunner(makeOptions({ maxTurns: 10 }));
+    const runner = new AgentRunner(makeOptions({
+      codexConfig: makeCodexConfig({
+        permissionMode: 'bypassPermissions',
+        allowedTools: ['Read'],
+        disallowedTools: ['Edit'],
+        systemPrompt: 'Stay focused on the current issue.',
+        canUseTool: { Bash: true, Write: false },
+        codexPath: '/usr/local/bin/codex',
+      }),
+    }));
     await runner.run();
 
-    // SDK handles all turns internally — single query call
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-
-    // Verify maxTurns passed to SDK
-    const queryOptions = mockQuery.mock.calls[0][0].options;
-    expect(queryOptions.maxTurns).toBe(10);
+    expect(lastClientOptions.codexPath).toBe('/usr/local/bin/codex');
+    expect(mockRunTurn).toHaveBeenCalledTimes(1);
+    expect(mockRunTurn).toHaveBeenCalledWith(expect.objectContaining({
+      approvalPolicy: 'never',
+      sandbox: 'danger-full-access',
+      configOverrides: {
+        enabled_tools: ['Read'],
+        disabled_tools: ['Edit', 'Write'],
+      },
+      developerInstructions: expect.stringContaining('Stay focused on the current issue.'),
+    }));
+    expect(mockRunTurn.mock.calls[0][0].developerInstructions).toContain(
+      'Prefer using these tools when applicable: Bash.',
+    );
   });
 
-  it('run: collects token usage from result message', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
+  it('run: defaults Codex thread execution to danger-full-access', async () => {
+    const { AgentRunner } = await import('../src/agent-runner.js');
+    const runner = new AgentRunner(makeOptions({
+      codexConfig: makeCodexConfig({ permissionMode: 'default' }),
+    }));
+    await runner.run();
 
+    expect(mockRunTurn).toHaveBeenCalledWith(expect.objectContaining({
+      approvalPolicy: 'never',
+      sandbox: 'danger-full-access',
+    }));
+  });
+
+  it('run: collects token usage from Codex turn result', async () => {
     const onTokenUsage = vi.fn();
+
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({ onTokenUsage }));
     const result = await runner.run();
@@ -175,8 +186,8 @@ describe('AgentRunner', () => {
         outputTokens: 50,
         totalTokens: 150,
         cacheReadInputTokens: 10,
-        cacheCreationInputTokens: 5,
-        costUsd: 0.01,
+        cacheCreationInputTokens: 0,
+        costUsd: 0,
       });
     }
 
@@ -187,9 +198,7 @@ describe('AgentRunner', () => {
   });
 
   it('run: returns error result on agent failure', async () => {
-    mockQuery.mockImplementation(() => {
-      throw new Error('SDK connection failed');
-    });
+    mockRunTurn.mockRejectedValue(new Error('app-server failed'));
 
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions());
@@ -198,7 +207,7 @@ describe('AgentRunner', () => {
     expect(result.kind).toBe('error');
     if (result.kind === 'error') {
       expect(result.issueId).toBe('issue-1');
-      expect(result.error.message).toContain('SDK connection failed');
+      expect(result.error.message).toContain('app-server failed');
       expect(result.attempt).toBe(1);
       expect(result.durationMs).toBeGreaterThanOrEqual(0);
     }
@@ -219,71 +228,44 @@ describe('AgentRunner', () => {
     }
   });
 
-  it('run: respects maxTurns limit', async () => {
-    // Every turn returns non-complete (no result message)
-    const nonCompleteMessages = [
-      { type: 'system', subtype: 'init', session_id: 'test-session-123' },
-    ];
-
-    mockQuery.mockReturnValue(asyncGen(nonCompleteMessages));
-
-    const { AgentRunner } = await import('../src/agent-runner.js');
-    const runner = new AgentRunner(makeOptions({ maxTurns: 1 }));
-    const result = await runner.run();
-
-    expect(result.kind).toBe('normal');
-    if (result.kind === 'normal') {
-      expect(result.turnsCompleted).toBe(1);
-    }
-    // Only 1 call since maxTurns=1
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-  });
-
-  it('run: calls onEvent callback for streaming events', async () => {
+  it('run: calls onEvent callback for Codex notifications', async () => {
     const onEvent = vi.fn();
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
+    mockRunTurn.mockImplementation(async () => {
+      lastClientOptions.onNotification({
+        method: 'turn/started',
+        params: { threadId: 'thread-123', turn: { id: 'turn-123' } },
+      });
+      lastClientOptions.onNotification({
+        method: 'turn/completed',
+        params: { threadId: 'thread-123', turn: { id: 'turn-123', status: 'completed' } },
+      });
+      return makeSuccessfulTurnResult();
+    });
 
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({ onEvent }));
     await runner.run();
 
-    // Should have been called for each message with a 'type' field
     expect(onEvent).toHaveBeenCalled();
-
-    // First call should be for the 'system' event
-    const firstCall = onEvent.mock.calls[0];
-    expect(firstCall[0]).toBe('issue-1');
-    expect(firstCall[1]).toBe('system');
-
-    // Second call should be for the 'result' event
-    const secondCall = onEvent.mock.calls[1];
-    expect(secondCall[0]).toBe('issue-1');
-    expect(secondCall[1]).toBe('result');
+    expect(onEvent.mock.calls[0][0]).toBe('issue-1');
+    expect(onEvent.mock.calls[0][1]).toBe('turn/started');
+    expect(onEvent.mock.calls[1][0]).toBe('issue-1');
+    expect(onEvent.mock.calls[1][1]).toBe('turn/completed');
   });
 
-  it('run: creates MCP server with linear_graphql tool when tracker is linear', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
+  it('run: registers a linear_graphql dynamic tool when tracker is linear', async () => {
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({
       trackerConfig: makeTrackerConfig({ kind: 'linear' }),
     }));
     await runner.run();
 
-    // createSdkMcpServer should have been called for the linear server
-    expect(mockCreateSdkMcpServer).toHaveBeenCalledTimes(1);
-    const serverOpts = mockCreateSdkMcpServer.mock.calls[0][0];
-    expect(serverOpts.name).toBe('linear');
-    expect(serverOpts.version).toBe('1.0.0');
-
-    // tool() should have been called with 'linear_graphql'
-    expect(mockTool).toHaveBeenCalledTimes(1);
-    expect(mockTool.mock.calls[0][0]).toBe('linear_graphql');
+    expect(mockRunTurn.mock.calls[0][0].dynamicTools).toEqual([
+      expect.objectContaining({ name: 'linear_graphql' }),
+    ]);
   });
 
-  it('run: creates MCP server with github_graphql tool when tracker is github', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
+  it('run: registers a github_graphql dynamic tool when tracker is github', async () => {
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({
       trackerConfig: makeTrackerConfig({
@@ -294,60 +276,12 @@ describe('AgentRunner', () => {
     }));
     await runner.run();
 
-    // createSdkMcpServer should have been called for the github server
-    expect(mockCreateSdkMcpServer).toHaveBeenCalledTimes(1);
-    const serverOpts = mockCreateSdkMcpServer.mock.calls[0][0];
-    expect(serverOpts.name).toBe('github');
-    expect(serverOpts.version).toBe('1.0.0');
-
-    // tool() should have been called with 'github_graphql'
-    expect(mockTool).toHaveBeenCalledTimes(1);
-    expect(mockTool.mock.calls[0][0]).toBe('github_graphql');
+    expect(mockRunTurn.mock.calls[0][0].dynamicTools).toEqual([
+      expect.objectContaining({ name: 'github_graphql' }),
+    ]);
   });
 
-  it('run: passes canUseTool callback when configured', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
-    const { AgentRunner } = await import('../src/agent-runner.js');
-    const runner = new AgentRunner(makeOptions({
-      claudeConfig: makeClaudeConfig({
-        canUseTool: { 'Bash': true, 'Edit': false },
-      }),
-    }));
-    await runner.run();
-
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-    const callArgs = mockQuery.mock.calls[0][0];
-    const canUseToolFn = callArgs.options.canUseTool;
-
-    // Callback should be a function
-    expect(typeof canUseToolFn).toBe('function');
-
-    // Allowed tool
-    expect(canUseToolFn('Bash')).toBe(true);
-    // Denied tool
-    expect(canUseToolFn('Edit')).toBe(false);
-    // Unknown tool -> undefined (default behavior)
-    expect(canUseToolFn('UnknownTool')).toBeUndefined();
-  });
-
-  it('run: does not pass canUseTool callback when not configured', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
-    const { AgentRunner } = await import('../src/agent-runner.js');
-    const runner = new AgentRunner(makeOptions({
-      claudeConfig: makeClaudeConfig({ canUseTool: null }),
-    }));
-    await runner.run();
-
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-    const callArgs = mockQuery.mock.calls[0][0];
-    expect(callArgs.options).not.toHaveProperty('canUseTool');
-  });
-
-  it('run: does not create MCP servers when tracker is memory (demo mode)', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
+  it('run: does not register tracker dynamic tools when tracker is memory', async () => {
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({
       trackerConfig: makeTrackerConfig({
@@ -359,21 +293,10 @@ describe('AgentRunner', () => {
     const result = await runner.run();
 
     expect(result.kind).toBe('normal');
-
-    // No MCP servers should be created for memory tracker
-    expect(mockCreateSdkMcpServer).not.toHaveBeenCalled();
-    expect(mockTool).not.toHaveBeenCalled();
-
-    // Verify mcpServers is NOT passed in query options
-    const callArgs = mockQuery.mock.calls[0][0];
-    expect(callArgs.options).not.toHaveProperty('mcpServers');
+    expect(mockRunTurn.mock.calls[0][0].dynamicTools).toEqual([]);
   });
 
-  // ── Integration: Session Logger ──────────────────────────────────────────
-
   it('run: creates and closes session log when sessionLogger is provided', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
     const mockSessionLogger = {
       createSessionLog: vi.fn().mockReturnValue({ info: vi.fn(), error: vi.fn() }),
       closeSessionLog: vi.fn(),
@@ -389,9 +312,7 @@ describe('AgentRunner', () => {
   });
 
   it('run: closes session log even on error when sessionLogger is provided', async () => {
-    mockQuery.mockImplementation(() => {
-      throw new Error('SDK connection failed');
-    });
+    mockRunTurn.mockRejectedValue(new Error('app-server failed'));
 
     const mockSessionLogger = {
       createSessionLog: vi.fn().mockReturnValue({ info: vi.fn(), error: vi.fn() }),
@@ -406,16 +327,12 @@ describe('AgentRunner', () => {
     expect(mockSessionLogger.closeSessionLog).toHaveBeenCalledWith('issue-1');
   });
 
-  // ── Integration: Rate Limiter ────────────────────────────────────────────
-
-  it('run: checks rate limiter before each turn and records requests', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
+  it('run: checks rate limiter before each turn and records success', async () => {
     const mockRateLimiter = {
       isLimited: vi.fn().mockReturnValue(false),
       recordSuccess: vi.fn(),
       recordLimit: vi.fn(),
-      getInfo: vi.fn().mockReturnValue({ isLimited: false, retryAfterMs: null, lastLimitedAt: null, limitCount: 0, source: 'claude-api' }),
+      getInfo: vi.fn().mockReturnValue({ isLimited: false, retryAfterMs: null, lastLimitedAt: null, limitCount: 0, source: 'codex-api' }),
     } as unknown as RateLimitTracker;
 
     const { AgentRunner } = await import('../src/agent-runner.js');
@@ -423,58 +340,86 @@ describe('AgentRunner', () => {
     const result = await runner.run();
 
     expect(result.kind).toBe('normal');
-    expect(mockRateLimiter.isLimited).toHaveBeenCalledWith('claude-api');
-    expect(mockRateLimiter.recordSuccess).toHaveBeenCalledWith('claude-api');
+    expect(mockRateLimiter.isLimited).toHaveBeenCalledWith('codex-api');
+    expect(mockRateLimiter.recordSuccess).toHaveBeenCalledWith('codex-api');
   });
 
-  // ── Integration: Input Handler ───────────────────────────────────────────
+  it('run: records Codex rate-limit style notifications', async () => {
+    const mockRateLimiter = {
+      isLimited: vi.fn().mockReturnValue(false),
+      recordSuccess: vi.fn(),
+      recordLimit: vi.fn(),
+      getInfo: vi.fn().mockReturnValue({ isLimited: false, retryAfterMs: null, lastLimitedAt: null, limitCount: 0, source: 'codex-api' }),
+    } as unknown as RateLimitTracker;
 
-  it('run: auto-responds to input_request events when autoRespondToInput is enabled', async () => {
-    // Simulate an input_request event followed by a result
-    const messagesWithInput = [
-      { type: 'system', subtype: 'init', session_id: 'test-session-123' },
-      { type: 'input_request', request_id: 'req-1' },
-      {
-        type: 'result',
-        subtype: 'success',
-        result: 'Done',
-        usage: {
-          input_tokens: 100,
-          output_tokens: 50,
-          cache_read_input_tokens: 10,
-          cache_creation_input_tokens: 5,
+    mockRunTurn.mockImplementation(async () => {
+      lastClientOptions.onNotification({
+        method: 'error',
+        params: {
+          error: {
+            message: 'Rate limited',
+            codexErrorInfo: 'usageLimitExceeded',
+          },
         },
-        total_cost_usd: 0.01,
-      },
-    ];
+      });
+      return makeSuccessfulTurnResult();
+    });
 
-    // Track if respondToInputRequest was called on the query object
-    const mockQueryInstance = asyncGen(messagesWithInput) as any;
-    mockQueryInstance.respondToInputRequest = vi.fn();
-    mockQuery.mockReturnValue(mockQueryInstance);
+    const { AgentRunner } = await import('../src/agent-runner.js');
+    const runner = new AgentRunner(makeOptions({ rateLimiter: mockRateLimiter }));
+    await runner.run();
+
+    expect(mockRateLimiter.recordLimit).toHaveBeenCalledWith('codex-api', 60_000);
+  });
+
+  it('run: auto-responds to item/tool/requestUserInput when autoRespondToInput is enabled', async () => {
+    const request = {
+      method: 'item/tool/requestUserInput',
+      id: 'req-1',
+      params: {
+        questions: [
+          {
+            id: 'q1',
+            options: null,
+          },
+          {
+            id: 'q2',
+            options: [
+              { label: 'Continue', description: 'Proceed with the default flow' },
+            ],
+          },
+        ],
+      },
+    };
+
+    mockRunTurn.mockImplementation(async () => {
+      const response = await lastClientOptions.handleServerRequest(request);
+      expect(response).toEqual({
+        answers: {
+          q1: {
+            answers: ['This is a non-interactive session. Please proceed with your best judgment.'],
+          },
+          q2: {
+            answers: ['Continue'],
+          },
+        },
+      });
+      return makeSuccessfulTurnResult();
+    });
 
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({
-      claudeConfig: makeClaudeConfig({ autoRespondToInput: true }),
+      codexConfig: makeCodexConfig({ autoRespondToInput: true }),
     }));
     const result = await runner.run();
 
     expect(result.kind).toBe('normal');
-    expect(mockQueryInstance.respondToInputRequest).toHaveBeenCalledWith(
-      'req-1',
-      'This is a non-interactive session. Please proceed with your best judgment.',
-    );
   });
 
-  // ── Integration: Turn Timeout ────────────────────────────────────────────
-
   it('run: wraps turn execution with TurnTimeout.withTimeout', async () => {
-    mockQuery.mockReturnValue(asyncGen(makeSuccessMessages()));
-
     const { AgentRunner } = await import('../src/agent-runner.js');
-    // Use a generous timeout so the test passes normally
     const runner = new AgentRunner(makeOptions({
-      claudeConfig: makeClaudeConfig({ turnTimeoutMs: 120_000 }),
+      codexConfig: makeCodexConfig({ turnTimeoutMs: 120_000 }),
     }));
     const result = await runner.run();
 
@@ -485,16 +430,11 @@ describe('AgentRunner', () => {
   });
 
   it('run: turn timeout produces TimeoutError when exceeded', async () => {
-    // Create a query that never resolves
-    mockQuery.mockReturnValue((async function* () {
-      yield { type: 'system', subtype: 'init', session_id: 'test-session-123' };
-      // Hang forever
-      await new Promise(() => {});
-    })());
+    mockRunTurn.mockImplementation(() => new Promise(() => {}));
 
     const { AgentRunner } = await import('../src/agent-runner.js');
     const runner = new AgentRunner(makeOptions({
-      claudeConfig: makeClaudeConfig({ turnTimeoutMs: 50 }),
+      codexConfig: makeCodexConfig({ turnTimeoutMs: 50 }),
       maxTurns: 1,
     }));
     const result = await runner.run();
