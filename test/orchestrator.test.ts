@@ -104,7 +104,7 @@ function makeConfig(overrides: Partial<haticeConfig> = {}): haticeConfig {
       maxConcurrentAgentsByState: {},
       retryOnNormalExit: false,
     },
-    claude: {
+    codex: {
       model: null,
       permissionMode: 'bypassPermissions',
       turnTimeoutMs: 3_600_000,
@@ -112,6 +112,10 @@ function makeConfig(overrides: Partial<haticeConfig> = {}): haticeConfig {
       allowedTools: null,
       disallowedTools: null,
       systemPrompt: null,
+      canUseTool: null,
+      codexPath: null,
+      autoRespondToInput: true,
+      dryRun: false,
     },
     server: { port: null, host: '127.0.0.1' },
     ...overrides,

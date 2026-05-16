@@ -15,9 +15,9 @@ polling:
 agent:
   maxConcurrentAgents: 3
   maxTurns: 0
-claude:
+codex:
   permissionMode: bypassPermissions
-  model: claude-sonnet-4-20250514
+  model: gpt-5.4
 server:
   port: 4000
 ---

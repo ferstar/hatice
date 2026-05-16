@@ -6,7 +6,7 @@ workspace:
 agent:
   maxConcurrentAgents: 2
   maxTurns: 0
-claude:
+codex:
   permissionMode: bypassPermissions
 server:
   port: 4000

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { renderLiveDashboard, stateBadgeClass } from '../src/dashboard-template.js';
+import { renderCodexJsonlViewer, renderLiveDashboard, stateBadgeClass } from '../src/dashboard-template.js';
 import type { OrchestratorSnapshot, SnapshotRunningEntry, SnapshotRetryEntry, TokenUsage } from '../src/types.js';
 
 function makeTokenUsage(overrides: Partial<TokenUsage> = {}): TokenUsage {
@@ -114,6 +114,16 @@ describe('renderLiveDashboard', () => {
     expect(tbodyMatch).not.toBeNull();
     expect(tbodyMatch![1]).toContain('MT-101');
     expect(tbodyMatch![1]).not.toContain('No agents running');
+  });
+
+  it('renders codex stream viewer links for running entries', () => {
+    const entry = makeRunningEntry({ identifier: 'ty/tyclaw#190' });
+    const html = renderLiveDashboard(makeSnapshot({ running: [entry] }));
+
+    expect(html).toContain('/codex-jsonl/view?identifier=ty%2Ftyclaw%23190');
+    expect(html).toContain('Open stream');
+    expect(html).toContain('Stop');
+    expect(html).toContain('data-stop-identifier="ty/tyclaw#190"');
   });
 
   it('renders multiple running entries', () => {
@@ -259,6 +269,80 @@ describe('renderLiveDashboard', () => {
       totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, secondsRunning: 3661 },
     }));
     expect(html).toContain('1h 1m 1s');
+  });
+});
+
+describe('renderCodexJsonlViewer', () => {
+  it('renders human and raw viewing modes', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('Human view');
+    expect(html).toContain('Raw jsonl');
+    expect(html).toContain('human-stream-output');
+    expect(html).toContain('raw-stream-output');
+    expect(html).toContain('Focus replies: on');
+    expect(html).toContain('focus-toggle');
+    expect(html).toContain('setMode(');
+    expect(html).toContain('replyFocus');
+    expect(html).toContain('renderHumanEntries');
+    expect(html).toContain('renderFocusedHumanEntries');
+    expect(html).toContain('renderHumanEntry');
+  });
+
+  it('embeds the requested identifier and raw stream url', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('ty/tyclaw#190');
+    expect(html).toContain('/api/v1/codex-jsonl?identifier=ty%2Ftyclaw%23190&follow=1');
+  });
+
+  it('includes reply-first affordances for collapsed activity details', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('shouldCollapseEntry');
+    expect(html).toContain('isPrimaryReplyEntry');
+    expect(html).toContain('Assistant replies stay in the main column');
+    expect(html).toContain('Activity');
+    expect(html).toContain("kind: 'activity'");
+  });
+
+  it('keeps activity in its own side rail scroll container', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('xl:sticky xl:top-0');
+    expect(html).toContain('xl:max-h-[calc(70vh-2rem)]');
+    expect(html).toContain('xl:overflow-auto');
+    expect(html).toContain('The main reply stream keeps its own vertical space.');
+  });
+
+  it('lets activity pause live tracking and resume with pending updates', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('activityFollow');
+    expect(html).toContain('activityVisibleCount');
+    expect(html).toContain('pendingActivityCount');
+    expect(html).toContain('Show latest activity');
+    expect(html).toContain('Newest stays at the top unless you pause activity tracking.');
+    expect(html).toContain('data-activity-list');
+    expect(html).toContain('data-activity-resume');
+  });
+
+  it('clamps compact activity card previews so tool output cards do not sprawl', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('data-activity-entry-preview');
+    expect(html).toContain('-webkit-line-clamp:4');
+    expect(html).toContain('overflow-hidden');
+    expect(html).toContain('break-words');
+  });
+
+  it('uses opaque clipped activity cards and shell so cards do not visually bleed past boundaries', () => {
+    const html = renderCodexJsonlViewer('ty/tyclaw#190');
+
+    expect(html).toContain('bg-white p-4 shadow-sm');
+    expect(html).toContain('bg-white/70 p-4 shadow-sm overflow-hidden');
+    expect(html).toContain('xl:max-h-[calc(70vh-2rem)]');
+    expect(html).toContain('overflow-x-hidden pb-1');
   });
 });
 

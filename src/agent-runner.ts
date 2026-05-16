@@ -4,10 +4,18 @@ import { TurnTimeout } from './turn-timeout.js';
 import { InputHandler } from './input-handler.js';
 import type { SessionLogger } from './session-logger.js';
 import type { RateLimitTracker } from './rate-limiter.js';
+import {
+  CodexAppServerClient,
+  type CodexDynamicTool,
+  type CodexServerNotification,
+  type CodexServerRequest,
+} from './codex-app-server.js';
 import type {
-  Issue, WorkerResult, TokenUsage, ClaudeConfig, TrackerConfig,
+  Issue, WorkerResult, TokenUsage, CodexConfig, TrackerConfig,
 } from './types.js';
 import { emptyTokenUsage } from './types.js';
+
+const CODEX_RATE_LIMIT_SOURCE = 'codex-api';
 
 export interface AgentRunnerOptions {
   issue: Issue;
@@ -15,7 +23,7 @@ export interface AgentRunnerOptions {
   promptTemplate: string;
   attempt: number;
   maxTurns: number;
-  claudeConfig: ClaudeConfig;
+  codexConfig: CodexConfig;
   trackerConfig: TrackerConfig;
   abortController: AbortController;
   onEvent?: (issueId: string, eventName: string, detail: string) => void;
@@ -36,7 +44,7 @@ export class AgentRunner {
     this.options = options;
     this.promptBuilder = new PromptBuilder();
 
-    if (options.claudeConfig.autoRespondToInput) {
+    if (options.codexConfig.autoRespondToInput) {
       this.inputHandler = new InputHandler(true);
     }
   }
@@ -59,8 +67,8 @@ export class AgentRunner {
 
       // Integration: Rate Limiter — check before execution
       if (this.options.rateLimiter) {
-        if (this.options.rateLimiter.isLimited('claude-api')) {
-          const info = this.options.rateLimiter.getInfo('claude-api');
+        if (this.options.rateLimiter.isLimited(CODEX_RATE_LIMIT_SOURCE)) {
+          const info = this.options.rateLimiter.getInfo(CODEX_RATE_LIMIT_SOURCE);
           const waitMs = info.retryAfterMs ?? 5000;
           this.sessionLog?.info({ waitMs }, 'Rate limited, waiting before execution');
           await delay(waitMs, abortController.signal);
@@ -70,10 +78,10 @@ export class AgentRunner {
       const prompt = await this.buildPrompt(1, maxTurns);
 
       // SDK handles all turns internally via maxTurns
-      const { claudeConfig } = this.options;
+      const { codexConfig } = this.options;
       const turnResult = await TurnTimeout.withTimeout(
         async (_signal) => this.executeTurn(prompt, 1),
-        claudeConfig.turnTimeoutMs,
+        codexConfig.turnTimeoutMs,
         abortController.signal,
       );
 
@@ -81,7 +89,7 @@ export class AgentRunner {
 
       // Integration: Rate Limiter — record successful request
       if (this.options.rateLimiter) {
-        this.options.rateLimiter.recordSuccess('claude-api');
+        this.options.rateLimiter.recordSuccess(CODEX_RATE_LIMIT_SOURCE);
       }
 
       // Aggregate usage
@@ -134,52 +142,18 @@ export class AgentRunner {
   }
 
   private async executeTurn(prompt: string, turn: number): Promise<TurnResult> {
-    // Dry-run mode: simulate agent execution without spawning Claude
-    if (this.options.claudeConfig.dryRun) {
+    // Dry-run mode: simulate agent execution without spawning Codex.
+    if (this.options.codexConfig.dryRun) {
       return this.simulateTurn(prompt, turn);
     }
 
-    let sdkModule: any;
-    let zod: any;
+    const { codexConfig, workspacePath, abortController } = this.options;
 
-    try {
-      // Dynamic import to avoid issues with mocking in tests
-      sdkModule = await import('@anthropic-ai/claude-agent-sdk');
-      zod = await import('zod');
-    } catch (importErr: any) {
-      throw new AgentError(`Failed to import Claude Agent SDK: ${importErr.message}`);
-    }
-
-    const { query, createSdkMcpServer, tool } = sdkModule;
-    const { z } = zod;
-
-    const mcpServers = this.buildMcpServers(createSdkMcpServer, tool, z);
-    const { claudeConfig, workspacePath, abortController } = this.options;
-
-    // Strip CLAUDECODE env var to allow spawning Claude from within a Claude session
     const cleanEnv = { ...process.env };
-    delete cleanEnv.CLAUDECODE;
 
-    const queryOptions: Record<string, unknown> = {
-      cwd: workspacePath,
-      ...(this.options.maxTurns > 0 && { maxTurns: this.options.maxTurns }),
-      abortController,
-      permissionMode: claudeConfig.permissionMode,
-      ...(claudeConfig.permissionMode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
-      env: cleanEnv,
-      ...(claudeConfig.model && { model: claudeConfig.model }),
-      ...(claudeConfig.allowedTools && { allowedTools: claudeConfig.allowedTools }),
-      ...(claudeConfig.disallowedTools && { disallowedTools: claudeConfig.disallowedTools }),
-      ...(claudeConfig.systemPrompt && { systemPrompt: claudeConfig.systemPrompt }),
-      ...(claudeConfig.canUseTool && {
-        canUseTool: (toolName: string): boolean | undefined => {
-          const map = claudeConfig.canUseTool!;
-          return toolName in map ? map[toolName] : undefined;
-        },
-      }),
-      ...(Object.keys(mcpServers).length > 0 && { mcpServers }),
-      ...(this.sessionId && turn > 1 && { resume: this.sessionId }),
-    };
+    const tooling = this.buildCodexTooling(codexConfig);
+    const dynamicTools = this.buildDynamicTools();
+    const dynamicToolHandlers = new Map(dynamicTools.map((toolDef) => [toolDef.name, toolDef]));
 
     const result: TurnResult = {
       isComplete: false,
@@ -187,65 +161,44 @@ export class AgentRunner {
       sessionId: null,
     };
 
-    let q: any;
-    try {
-      q = query({ prompt, options: queryOptions as any });
-    } catch (spawnErr: any) {
-      throw new AgentError(`Failed to start Claude agent query: ${spawnErr.message}`);
-    }
+    const client = new CodexAppServerClient({
+      codexPath: codexConfig.codexPath,
+      env: cleanEnv,
+      onNotification: (notification) => {
+        this.handleCodexNotification(notification, turn);
+      },
+      handleServerRequest: async (request) => {
+        return this.handleCodexServerRequest(request, dynamicToolHandlers);
+      },
+    });
 
     try {
-      for await (const msg of q) {
-        // Track events
-        if ('type' in msg) {
-          this.options.onEvent?.(this.options.issue.id, msg.type, JSON.stringify(msg).slice(0, 200));
+      const turnResult = await client.runTurn({
+        prompt,
+        cwd: workspacePath,
+        model: codexConfig.model,
+        approvalPolicy: tooling.approvalPolicy,
+        sandbox: tooling.sandbox,
+        threadId: this.sessionId && turn > 1 ? this.sessionId : null,
+        configOverrides: tooling.configOverrides,
+        developerInstructions: tooling.developerInstructions,
+        dynamicTools: dynamicTools.map(({ name, description, inputSchema, deferLoading }) => ({
+          name,
+          description,
+          inputSchema,
+          deferLoading,
+        })),
+        abortSignal: abortController.signal,
+      });
 
-          // Integration: Session Logger — log agent events
-          this.sessionLog?.info({ type: msg.type, turn }, 'Agent event');
-        }
+      result.isComplete = turnResult.status === 'completed';
+      result.usage = turnResult.usage;
+      result.sessionId = turnResult.threadId;
 
-        // Capture session ID from init
-        if (msg.type === 'system' && 'subtype' in msg && msg.subtype === 'init' && 'session_id' in msg) {
-          result.sessionId = msg.session_id as string;
-        }
-
-        // Integration: Input Handler — auto-respond to input requests
-        if ((msg as any).type === 'input_request' && this.inputHandler?.shouldAutoRespond()) {
-          const requestId = (msg as any).request_id;
-          const response = this.inputHandler.getAutoResponse();
-          if (requestId && typeof (q as any).respondToInputRequest === 'function') {
-            (q as any).respondToInputRequest(requestId, response);
-          }
-        }
-
-        // Integration: Rate Limiter — detect rate limit events
-        if (this.options.rateLimiter) {
-          if ((msg as any).type === 'error' && 'status' in msg && (msg as any).status === 429) {
-            const retryAfterMs = (msg as any).retry_after_ms ?? 60_000;
-            this.options.rateLimiter.recordLimit('claude-api', retryAfterMs);
-            this.sessionLog?.info({ retryAfterMs }, 'Rate limit detected');
-          }
-        }
-
-        // Capture result
-        if (msg.type === 'result') {
-          result.isComplete = true;
-          this.sessionLog?.info({
-            stopReason: (msg as any).stop_reason,
-            numTurns: (msg as any).num_turns,
-          }, 'Agent result');
-          if ('usage' in msg && msg.usage) {
-            const u = msg.usage as any;
-            result.usage = {
-              inputTokens: u.input_tokens ?? 0,
-              outputTokens: u.output_tokens ?? 0,
-              totalTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
-              cacheReadInputTokens: u.cache_read_input_tokens ?? 0,
-              cacheCreationInputTokens: u.cache_creation_input_tokens ?? 0,
-              costUsd: (msg as any).total_cost_usd ?? 0,
-            };
-          }
-        }
+      if (turnResult.status !== 'completed') {
+        const message = turnResult.errorMessage
+          ?? (turnResult.status === 'interrupted' ? 'Codex turn interrupted' : 'Codex turn failed');
+        throw new AgentError(message);
       }
     } catch (streamErr: any) {
       throw new AgentError(`Agent stream error: ${streamErr.message}`);
@@ -278,72 +231,181 @@ export class AgentRunner {
     };
   }
 
-  private buildMcpServers(
-    createSdkMcpServer: any,
-    toolFn: any,
-    z: any,
-  ): Record<string, unknown> {
-    const servers: Record<string, unknown> = {};
+  private buildDynamicTools(): DynamicToolDefinition[] {
     const { trackerConfig } = this.options;
 
     if (trackerConfig.kind === 'linear') {
-      servers.linear = createSdkMcpServer({
-        name: 'linear',
-        version: '1.0.0',
-        tools: [
-          toolFn(
-            'linear_graphql',
-            'Execute raw GraphQL queries against the Linear API. The API token is pre-configured.',
-            {
-              query: z.string().describe('The GraphQL query string'),
-              variables: z.record(z.unknown()).optional().describe('Optional query variables'),
+      return [{
+        name: 'linear_graphql',
+        description: 'Execute raw GraphQL queries against the Linear API. The API token is pre-configured.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'The GraphQL query string' },
+            variables: { type: 'object', description: 'Optional query variables' },
+          },
+          required: ['query'],
+        },
+        deferLoading: true,
+        handler: async ({ query, variables }: GraphqlToolArguments) => {
+          const response = await fetch(trackerConfig.endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: trackerConfig.apiKey,
             },
-            async ({ query: gqlQuery, variables }: { query: string; variables?: Record<string, unknown> }) => {
-              const response = await fetch(trackerConfig.endpoint, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: trackerConfig.apiKey,
-                },
-                body: JSON.stringify({ query: gqlQuery, variables }),
-              });
-              const data = await response.json();
-              return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-            },
-          ),
-        ],
-      });
-    } else if (trackerConfig.kind === 'github') {
-      servers.github = createSdkMcpServer({
-        name: 'github',
-        version: '1.0.0',
-        tools: [
-          toolFn(
-            'github_graphql',
-            'Execute raw GraphQL queries against the GitHub API. The API token is pre-configured.',
-            {
-              query: z.string().describe('The GraphQL query string'),
-              variables: z.record(z.unknown()).optional().describe('Optional query variables'),
-            },
-            async ({ query: gqlQuery, variables }: { query: string; variables?: Record<string, unknown> }) => {
-              const response = await fetch('https://api.github.com/graphql', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${trackerConfig.apiKey}`,
-                },
-                body: JSON.stringify({ query: gqlQuery, variables }),
-              });
-              const data = await response.json();
-              return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-            },
-          ),
-        ],
-      });
+            body: JSON.stringify({ query, variables }),
+          });
+          return response.json();
+        },
+      }];
     }
 
-    return servers;
+    if (trackerConfig.kind === 'github') {
+      return [{
+        name: 'github_graphql',
+        description: 'Execute raw GraphQL queries against the GitHub API. The API token is pre-configured.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'The GraphQL query string' },
+            variables: { type: 'object', description: 'Optional query variables' },
+          },
+          required: ['query'],
+        },
+        deferLoading: true,
+        handler: async ({ query, variables }: GraphqlToolArguments) => {
+          const response = await fetch('https://api.github.com/graphql', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${trackerConfig.apiKey}`,
+            },
+            body: JSON.stringify({ query, variables }),
+          });
+          return response.json();
+        },
+      }];
+    }
+
+    return [];
   }
+
+  private buildCodexTooling(codexConfig: CodexConfig): {
+    approvalPolicy: string;
+    sandbox: 'read-only' | 'workspace-write' | 'danger-full-access' | null;
+    configOverrides: Record<string, unknown> | null;
+    developerInstructions: string | null;
+  } {
+    const configOverrides: Record<string, unknown> = {};
+    const disabledTools = new Set<string>(codexConfig.disallowedTools ?? []);
+    const preferredTools: string[] = [];
+
+    if (codexConfig.canUseTool) {
+      for (const [toolName, enabled] of Object.entries(codexConfig.canUseTool)) {
+        if (enabled) {
+          preferredTools.push(toolName);
+        } else {
+          disabledTools.add(toolName);
+        }
+      }
+    }
+
+    if (codexConfig.allowedTools?.length) {
+      configOverrides.enabled_tools = codexConfig.allowedTools;
+    }
+
+    if (disabledTools.size > 0) {
+      configOverrides.disabled_tools = [...disabledTools];
+    }
+
+    const developerInstructions = [
+      codexConfig.systemPrompt,
+      preferredTools.length > 0
+        ? `Prefer using these tools when applicable: ${preferredTools.join(', ')}.`
+        : null,
+    ].filter((value): value is string => Boolean(value)).join('\n\n') || null;
+
+    return {
+      approvalPolicy: 'never',
+      sandbox: 'danger-full-access',
+      configOverrides: Object.keys(configOverrides).length > 0 ? configOverrides : null,
+      developerInstructions,
+    };
+  }
+
+  private handleCodexNotification(notification: CodexServerNotification, turn: number): void {
+    this.options.onEvent?.(
+      this.options.issue.id,
+      notification.method,
+      JSON.stringify(notification.params).slice(0, 200),
+    );
+    this.sessionLog?.info({ method: notification.method, turn }, 'Agent event');
+
+    if (!this.options.rateLimiter) {
+      return;
+    }
+
+    if (notification.method === 'error') {
+      const codexErrorInfo = notification.params?.error?.codexErrorInfo;
+      if (codexErrorInfo === 'usageLimitExceeded' || codexErrorInfo === 'serverOverloaded') {
+        const retryAfterMs = 60_000;
+        this.options.rateLimiter.recordLimit(CODEX_RATE_LIMIT_SOURCE, retryAfterMs);
+        this.sessionLog?.info({ retryAfterMs, codexErrorInfo }, 'Rate limit detected');
+      }
+    }
+  }
+
+  private async handleCodexServerRequest(
+    request: CodexServerRequest,
+    dynamicToolHandlers: Map<string, DynamicToolDefinition>,
+  ): Promise<unknown> {
+    if (request.method === 'item/tool/requestUserInput') {
+      const inputHandler = this.inputHandler;
+      if (!inputHandler?.shouldAutoRespond()) {
+        throw new AgentError('Codex requested user input in a non-interactive Hatice session');
+      }
+
+      const answers = Object.fromEntries(
+        (request.params?.questions ?? []).map((question: any) => [
+          question.id,
+          {
+            answers: question.options?.length
+              ? [question.options[0].label]
+              : [inputHandler.getAutoResponse()],
+          },
+        ]),
+      );
+
+      return { answers };
+    }
+
+    if (request.method === 'item/tool/call') {
+      const tool = dynamicToolHandlers.get(request.params.tool);
+      if (!tool) {
+        throw new AgentError(`Unknown Codex dynamic tool: ${request.params.tool}`);
+      }
+
+      const content = await tool.handler(request.params.arguments as GraphqlToolArguments);
+      return {
+        contentItems: [
+          { type: 'inputText', text: JSON.stringify(content, null, 2) },
+        ],
+        success: true,
+      };
+    }
+
+    throw new AgentError(`Unhandled Codex server request: ${request.method}`);
+  }
+}
+
+interface DynamicToolDefinition extends CodexDynamicTool {
+  handler: (args: GraphqlToolArguments) => Promise<unknown>;
+}
+
+interface GraphqlToolArguments {
+  query: string;
+  variables?: Record<string, unknown>;
 }
 
 interface TurnResult {

@@ -50,6 +50,7 @@ function createMockOrchestrator(snapshot?: Partial<OrchestratorSnapshot>) {
   return {
     getState: () => ({ snapshot: () => full }),
     refresh: async () => {},
+    stopRunningIssue: async () => false,
   };
 }
 

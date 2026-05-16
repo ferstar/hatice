@@ -114,14 +114,14 @@ describe('validateConfig', () => {
     expect(cfg.agent.maxRetryBackoffMs).toBe(300_000);
     expect(cfg.agent.maxConcurrentAgentsByState).toEqual({});
 
-    // claude defaults
-    expect(cfg.claude.permissionMode).toBe('bypassPermissions');
-    expect(cfg.claude.model).toBeNull();
-    expect(cfg.claude.turnTimeoutMs).toBe(3_600_000);
-    expect(cfg.claude.stallTimeoutMs).toBe(300_000);
-    expect(cfg.claude.allowedTools).toBeNull();
-    expect(cfg.claude.disallowedTools).toBeNull();
-    expect(cfg.claude.systemPrompt).toBeNull();
+    // codex defaults
+    expect(cfg.codex.permissionMode).toBe('bypassPermissions');
+    expect(cfg.codex.model).toBeNull();
+    expect(cfg.codex.turnTimeoutMs).toBe(3_600_000);
+    expect(cfg.codex.stallTimeoutMs).toBe(300_000);
+    expect(cfg.codex.allowedTools).toBeNull();
+    expect(cfg.codex.disallowedTools).toBeNull();
+    expect(cfg.codex.systemPrompt).toBeNull();
 
     // server defaults
     expect(cfg.server.host).toBe('127.0.0.1');
@@ -175,6 +175,28 @@ describe('validateConfig', () => {
     };
     const cfg = validateConfig(raw);
     expect(cfg.tracker.kind).toBe('github');
+  });
+
+  it('rejects the legacy top-level config key', () => {
+    const raw = {
+      ...minimalRaw,
+      claude: {
+        model: 'legacy-model',
+      },
+    };
+
+    expect(() => validateConfig(raw)).toThrow(/top-level "claude" is no longer supported/);
+  });
+
+  it('rejects the legacy codex binary path key', () => {
+    const raw = {
+      ...minimalRaw,
+      codex: {
+        claudeCodePath: '/usr/local/bin/legacy-agent',
+      },
+    };
+
+    expect(() => validateConfig(raw)).toThrow(/"codex\.claudeCodePath" is no longer supported/);
   });
 });
 

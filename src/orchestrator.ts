@@ -79,6 +79,26 @@ export class Orchestrator extends EventEmitter<haticeEvents> {
     await this.onTick();
   }
 
+  async stopRunningIssue(target: string): Promise<boolean> {
+    const entry = Array.from(this.state.running.values()).find(
+      (running) => running.issueId === target || running.identifier === target,
+    );
+    if (!entry) {
+      return false;
+    }
+
+    entry.lastEvent = 'stop_requested';
+    entry.lastEventAt = new Date();
+    entry.lastActivityAt = new Date();
+    entry.abortController.abort();
+
+    this.emit('agent:event', entry.issueId, 'stop_requested', 'Stop requested from dashboard');
+    this.eventBus.emit('agent:event', entry.issueId, 'stop_requested', 'Stop requested from dashboard');
+    this.emitStateUpdated();
+    this.log.info({ issueId: entry.issueId, identifier: entry.identifier }, 'Stop requested for running issue');
+    return true;
+  }
+
   private scheduleTick(delayMs: number): void {
     if (!this.started) return;
     this.tickTimer = setTimeout(() => this.onTick(), delayMs);
@@ -236,7 +256,7 @@ export class Orchestrator extends EventEmitter<haticeEvents> {
         promptTemplate: workflow.promptTemplate,
         attempt,
         maxTurns: this.config.agent.maxTurns,
-        claudeConfig: this.config.claude,
+        codexConfig: this.config.codex,
         trackerConfig: this.config.tracker,
         abortController,
         onEvent: (id, name, detail) => {
@@ -307,7 +327,7 @@ export class Orchestrator extends EventEmitter<haticeEvents> {
       const entry = this.state.running.get(issueId);
       if (!entry) return;
       const elapsed = Date.now() - entry.lastActivityAt.getTime();
-      if (elapsed > this.config.claude.stallTimeoutMs) {
+      if (elapsed > this.config.codex.stallTimeoutMs) {
         this.log.warn({ issueId, elapsed }, 'Agent stalled, aborting');
         abortController.abort();
       }
